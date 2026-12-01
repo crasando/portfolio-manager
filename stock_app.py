@@ -8,6 +8,7 @@ import csv
 import html
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -19,10 +20,11 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
 
-from PySide6.QtCharts import (QBarCategoryAxis, QBarSet, QChart, QChartView, QPieSeries,
-                              QPieSlice, QStackedBarSeries, QValueAxis)
-from PySide6.QtCore import QByteArray, Qt, QThread, QTimer, Signal
-from PySide6.QtWidgets import QAbstractItemView, QCheckBox, QMenu
+from PySide6.QtCharts import (QBarCategoryAxis, QBarSet, QChart, QChartView, QDateTimeAxis,
+                              QLineSeries, QPieSeries, QPieSlice, QStackedBarSeries, QValueAxis)
+from PySide6.QtCore import QByteArray, QDateTime, Qt, QThread, QTimer, Signal
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QMenu, QProgressBar,
+                               QSpinBox)
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
@@ -79,7 +81,10 @@ CREATE TABLE IF NOT EXISTS portfolios(
 CREATE TABLE IF NOT EXISTS holdings(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   category TEXT, market TEXT, name TEXT, ticker TEXT, currency TEXT,
-  qty REAL, avg REAL, manual_price REAL, portfolio_id INTEGER, sort INTEGER);
+  qty REAL, avg REAL, manual_price REAL, portfolio_id INTEGER, sort INTEGER,
+  note TEXT, target REAL, stop REAL);
+CREATE TABLE IF NOT EXISTS asset_history(
+  date TEXT, pf INTEGER, total REAL, invested REAL, fx REAL, PRIMARY KEY(date, pf));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -100,6 +105,9 @@ class DB:
             self.c.execute("ALTER TABLE holdings ADD COLUMN portfolio_id INTEGER")
         if "sort" not in cols:  # 사용자 지정 순서
             self.c.execute("ALTER TABLE holdings ADD COLUMN sort INTEGER")
+        for col, typ in (("note", "TEXT"), ("target", "REAL"), ("stop", "REAL")):
+            if col not in cols:  # 메모 · 목표가 · 손절가
+                self.c.execute(f"ALTER TABLE holdings ADD COLUMN {col} {typ}")
         self.c.execute("UPDATE holdings SET sort=id WHERE sort IS NULL")
         if not self.q("SELECT id FROM portfolios"):
             self.c.execute("INSERT INTO portfolios(name) VALUES('내 포트폴리오')")
@@ -125,14 +133,14 @@ class DB:
 # ---------------- 시세 ----------------
 def yahoo_quote(ticker):
     """야후 파이낸스 지연 시세 + 최근 2년 배당 기록 + 52주·기간 수익률.
-    반환: (가격 또는 None, [(배당락일, 주당 배당금), ...], 통계 dict)"""
+    반환: (가격 또는 None, [(배당락일, 주당 배당금), ...], 통계 dict, [(날짜, 종가), ...])"""
     try:
         url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
                + urllib.parse.quote(ticker) + "?range=2y&interval=1d&events=div")
         with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
             res = json.load(r)["chart"]["result"][0]
     except Exception:
-        return None, [], {}
+        return None, [], {}, []
     price = None
     try:
         price = res["meta"].get("regularMarketPrice")
@@ -166,7 +174,17 @@ def yahoo_quote(ticker):
             stats["ret1m"], stats["ret6m"], stats["ret1y"] = back(30), back(182), back(365)
     except Exception:
         stats = {}
-    return price, sorted(divs), stats
+    series = []
+    try:  # 위험·벤치마크 계산용 일별 종가 (최근 약 1년)
+        pts = [(t, c) for t, c in zip(res.get("timestamp") or [],
+                                      res["indicators"]["quote"][0]["close"]) if c is not None]
+        by_day = {}
+        for t, c in pts[-262:]:
+            by_day[datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")] = float(c)
+        series = sorted(by_day.items())
+    except Exception:
+        series = []
+    return price, sorted(divs), stats, series
 
 
 def yahoo_price(ticker):
@@ -441,7 +459,7 @@ def get_upcoming(ticker, ys):
 
 
 class PriceWorker(QThread):
-    done = Signal(dict, dict, dict, dict)  # (시세, 배당기록, 발표된 배당 일정, 52주·수익률 통계)
+    done = Signal(dict, dict, dict, dict, dict)  # (시세, 배당기록, 발표 일정, 통계, 일별 종가)
 
     def __init__(self, tickers, sheet_url):
         super().__init__()
@@ -449,16 +467,19 @@ class PriceWorker(QThread):
 
     def run(self):
         sp = sheet_prices(self.sheet_url) if self.sheet_url else {}
-        prices, divs, upcoming, stats = {}, {}, {}, {}
+        prices, divs, upcoming, stats, series = {}, {}, {}, {}, {}
         ys = YahooSession()
         for t in list(self.tickers) + ["KRW=X"]:
-            price, d, st = yahoo_quote(t)
+            price, d, st, ser = yahoo_quote(t)
             prices[t] = sp.get(t) or price
             divs[t] = d
             stats[t] = st
+            series[t] = ser
             if t != "KRW=X":
                 upcoming[t] = get_upcoming(t, ys)
-        self.done.emit(prices, divs, upcoming, stats)
+        for b in ("^GSPC", "^KS11"):  # 벤치마크: S&P500, 코스피
+            series[b] = yahoo_quote(b)[3]
+        self.done.emit(prices, divs, upcoming, stats, series)
 
 
 def _num(x):
@@ -604,6 +625,9 @@ class HoldingDialog(QDialog):
         self.name = QLineEdit()
         self.name.setPlaceholderText("선택 (티커 없는 자산은 필수)")
         self.qty, self.price, self.manual = spin(4), spin(4), spin(4)
+        self.target, self.stop = spin(4), spin(4)
+        self.note = QLineEdit()
+        self.note.setPlaceholderText("예: 매수 이유, 투자 계획")
         self.cur = QComboBox()
         self.cur.addItems(["KRW", "USD"])
         form = QFormLayout(self)
@@ -616,6 +640,9 @@ class HoldingDialog(QDialog):
         form.addRow("평균 매수단가" if editing else "매수 단가", self.price)
         form.addRow("통화 (기타 시장만)", self.cur)
         form.addRow("수동 현재가 (선택)", self.manual)
+        form.addRow("목표가 (선택, 0=없음)", self.target)
+        form.addRow("손절가 (선택, 0=없음)", self.stop)
+        form.addRow("메모 (선택)", self.note)
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
@@ -631,6 +658,9 @@ class HoldingDialog(QDialog):
             self.price.setValue(h["avg"])
             self.cur.setCurrentText(h["currency"])
             self.manual.setValue(h["manual_price"] or 0)
+            self.target.setValue(h["target"] or 0)
+            self.stop.setValue(h["stop"] or 0)
+            self.note.setText(h["note"] or "")
 
     def on_market(self, m):
         self.query.setPlaceholderText(self.HINTS[m])
@@ -645,6 +675,7 @@ class HoldingDialog(QDialog):
             query=self.query.text(), name=self.name.text().strip(),
             qty=self.qty.value(), price=self.price.value(),
             cur=self.cur.currentText(), manual=self.manual.value(),
+            target=self.target.value(), stop=self.stop.value(), note=self.note.text().strip(),
         )
 
 
@@ -701,6 +732,12 @@ def price_text(v, cur):
     return f"${v:,.2f}" if cur == "USD" else f"{v:,.0f}원"
 
 
+def ro(item):
+    """표 칸을 수정할 수 없게 (목표 비중 칸만 수정 가능하게 둘 때 사용)."""
+    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+    return item
+
+
 def cell(text, right=True, color=None):
     it = QTableWidgetItem(text)
     if right:
@@ -708,6 +745,150 @@ def cell(text, right=True, color=None):
     if color:
         it.setForeground(color)
     return it
+
+
+# ---------------- 위험·성과 계산 (참고 코드 analytics.py에서 필요한 것만) ----------------
+def series_returns(series):
+    """[(날짜, 종가)] → [(날짜, 일간 수익률)]"""
+    out = []
+    for i in range(1, len(series)):
+        p0, p1 = series[i - 1][1], series[i][1]
+        if p0:
+            out.append((series[i][0], p1 / p0 - 1.0))
+    return out
+
+
+def _mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
+
+
+def _std(xs):
+    if len(xs) < 2:
+        return 0.0
+    m = _mean(xs)
+    return math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1))
+
+
+def ann_vol(rets):
+    """연율화 변동성(%). rets=일간 수익률 목록."""
+    return _std(rets) * math.sqrt(252) * 100.0
+
+
+def max_dd(values):
+    """최대낙폭(%, 음수). values=가치(또는 가격) 시계열."""
+    peak, mdd = None, 0.0
+    for v in values:
+        peak = v if peak is None or v > peak else peak
+        if peak and peak > 0:
+            mdd = min(mdd, v / peak - 1.0)
+    return mdd * 100.0
+
+
+def sharpe_ratio(rets):
+    """샤프지수(연율화, 무위험수익률 0 가정)."""
+    sd = _std(rets)
+    return (_mean(rets) / sd) * math.sqrt(252) if len(rets) >= 2 and sd else None
+
+
+def beta_of(a, b):
+    """b(벤치마크) 대비 a의 베타. 두 목록은 같은 날짜끼리 맞춰져 있어야 해요."""
+    n = min(len(a), len(b))
+    if n < 20:
+        return None
+    a, b = a[-n:], b[-n:]
+    ma, mb = _mean(a), _mean(b)
+    var = sum((x - mb) ** 2 for x in b) / (n - 1)
+    cov = sum((a[i] - ma) * (b[i] - mb) for i in range(n)) / (n - 1)
+    return cov / var if var else None
+
+
+def corr_of(a, b):
+    n = min(len(a), len(b))
+    if n < 20:
+        return None
+    a, b = a[-n:], b[-n:]
+    ma, mb = _mean(a), _mean(b)
+    sa = math.sqrt(sum((x - ma) ** 2 for x in a))
+    sb = math.sqrt(sum((x - mb) ** 2 for x in b))
+    if sa == 0 or sb == 0:
+        return None
+    return sum((a[i] - ma) * (b[i] - mb) for i in range(n)) / (sa * sb)
+
+
+def align_returns(ra, rb):
+    """[(날짜, 수익률)] 두 목록을 공통 날짜로 맞춰 (a 값들, b 값들)로."""
+    mb = dict(rb)
+    xs, ys = [], []
+    for d, x in ra:
+        if d in mb:
+            xs.append(x)
+            ys.append(mb[d])
+    return xs, ys
+
+
+def blend_returns(parts):
+    """[(가중치, [(날짜, 수익률)])] → 날짜별 가중평균. 그날 거래된 자산끼리 가중치를 다시 맞춰요."""
+    acc = {}
+    for w, rets in parts:
+        if not w or w <= 0:
+            continue
+        for d, r in rets:
+            a = acc.setdefault(d, [0.0, 0.0])
+            a[0] += w * r
+            a[1] += w
+    return [(d, a[0] / a[1]) for d, a in sorted(acc.items()) if a[1] > 0]
+
+
+def cum_index(rets, base=100.0):
+    v, out = base, []
+    for d, r in rets:
+        v *= 1 + r
+        out.append((d, v))
+    return out
+
+
+def rebalance_plan(items, targets, cash=0.0):
+    """items=[(키, 현재금액)], targets={키: 목표%} →
+    [(키, 현재금액, 현재%, 목표% 또는 None, 차이%p 또는 None, 조정금액 또는 None)]
+    조정금액 > 0 이면 더 사야 하는 금액, < 0 이면 줄여야 하는 금액 (추가 투자금 cash 반영)."""
+    total = sum(v for _, v in items)
+    base = total + cash
+    out = []
+    for k, v in items:
+        cur = v / total * 100.0 if total else 0.0
+        t = targets.get(k)
+        if t is None:
+            out.append((k, v, cur, None, None, None))
+        else:
+            out.append((k, v, cur, t, t - cur, base * t / 100.0 - v))
+    return out
+
+
+def scenario_values(holds, fx_pct, mkt_pct):
+    """holds=[dict(market, currency, value, cost)] (원화 기준). fx_pct=환율 변화(%), mkt_pct={시장: 주가 변화%}.
+    반환: [(원본, 시나리오 평가금액, 시나리오 투자금)]"""
+    out = []
+    for h in holds:
+        fxm = 1 + fx_pct / 100.0 if h["currency"] == "USD" else 1.0
+        v = h["value"] * (1 + mkt_pct.get(h["market"], 0.0) / 100.0) * fxm
+        out.append((h, v, h["cost"] * fxm))
+    return out
+
+
+def simulate_dividends(v0, d0, years, g, dg, contrib, reinvest):
+    """배당 재투자 시뮬레이션(단위 모델). v0=현재 평가금액, d0=현재 연 배당금, g=연 주가 상승률,
+    dg=연 배당 성장률, contrib=매년 추가 투자금. 반환: [(연차, 평가금액, 연 배당금, 누적 배당)]"""
+    if v0 <= 0 or years <= 0:
+        return []
+    y0 = d0 / v0
+    units, cum, rows = v0, 0.0, []
+    for t in range(1, years + 1):
+        div = units * y0 * (1 + dg) ** (t - 1)
+        cum += div
+        price_end = (1 + g) ** t
+        units += (contrib + (div if reinvest else 0.0)) / price_end
+        rows.append((t, units * price_end, div, cum))
+    return rows
 
 
 WD = ["월", "화", "수", "목", "금", "토", "일"]
@@ -940,7 +1121,8 @@ class ReorderTable(QTableWidget):
 class MainWindow(QMainWindow):
     HEAD = ["포트폴리오", "분류", "시장", "이름", "티커", "수량", "평균단가", "현재가",
             "투자금(원)", "평가금액(원)", "손익(원)", "수익률(%)",
-            "통화", "비중(%)", "배당수익률(%)", "PER", "PBR", "ROE(%)"]
+            "통화", "비중(%)", "배당수익률(%)", "PER", "PBR", "ROE(%)",
+            "목표가", "목표가까지(%)", "손절가", "메모"]
     VAL_HEAD = ["종목", "평가금액(원)", "비중(%)", "PER", "선행PER", "PBR", "ROE(%)", "EPS", "BPS",
                 "배당수익률(%)", "배당성향(%)", "영업이익률(%)", "부채비율(%)",
                 "52주 고점 대비(%)", "52주 범위 위치(%)", "1개월(%)", "6개월(%)", "1년(%)",
@@ -949,7 +1131,7 @@ class MainWindow(QMainWindow):
     DIV_HEAD = ["배당락일", "구분", "종목", "주당 배당금", "수량", "수령액(원)", "지급일 / 근거"]
     HOL_HEAD = ["날짜", "요일", "시장", "구분", "사유", "남은 날"]
     NAME_COL = 3  # 이름 열은 숨길 수 없게 고정
-    COL_DEFAULT_HIDDEN = (12, 13, 14, 15, 16, 17)
+    COL_DEFAULT_HIDDEN = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
 
     def __init__(self):
         super().__init__()
@@ -960,6 +1142,9 @@ class MainWindow(QMainWindow):
         self.fund_worker = None
         self.upcoming = {}
         self.stats = {}
+        self.series = {}  # 일별 종가 (위험·벤치마크 계산용)
+        self.last_rows, self.last_fx, self.last_tv, self.last_tc = [], 1400.0, 0.0, 0.0
+        self.div_pre_total = self.div_post_total = 0.0  # 향후 12개월 배당 합계 (세전/세후, 원)
         try:
             self.fund = json.loads(self.db.get_setting("fund_cache", "{}"))
         except Exception:
@@ -1111,6 +1296,10 @@ class MainWindow(QMainWindow):
         dl.addWidget(self.div_note)
         dl.addWidget(self.div_total)
         dbar = QHBoxLayout()
+        self.tax_chk = QCheckBox("세후로 보기 (미국 15%, 한국 15.4% 가정)")
+        self.tax_chk.setChecked(self.db.get_setting("div_aftertax", "0") == "1")
+        self.tax_chk.stateChanged.connect(self.on_tax_changed)
+        dbar.addWidget(self.tax_chk)
         dbar.addStretch()
         for text, cfg in (("월별 표 열 설정", self.mon_cols), ("상세 표 열 설정", self.det_cols)):
             b = QPushButton(text)
@@ -1221,10 +1410,25 @@ class MainWindow(QMainWindow):
         self.market_timer.timeout.connect(self.update_market_status)
         self.market_timer.start(30 * 1000)
 
+        # ----- 새 기능 탭들 (큰 탭 안의 작은 탭으로 정리) -----
+        sub.addTab(self.build_risk_tab(), "리스크")
+        sub.addTab(self.build_trend_tab(), "자산 추이")
+        sub.addTab(self.build_bench_tab(), "벤치마크 비교")
+        div_tabs = QTabWidget()
+        div_tabs.addTab(divw, "일정")
+        div_tabs.addTab(self.build_goal_tab(), "목표·재투자")
+        tool_tabs = QTabWidget()
+        tool_tabs.addTab(self.build_rebalance_tab(), "리밸런싱")
+        tool_tabs.addTab(self.build_scenario_tab(), "시나리오")
+        self.nested_tabs = (sub, div_tabs, tool_tabs)
+        for nt in self.nested_tabs:
+            nt.setDocumentMode(True)
+
         tabs = QTabWidget()
         tabs.addTab(split, "포트폴리오")
         tabs.addTab(sub, "분석")
-        tabs.addTab(divw, "배당")
+        tabs.addTab(div_tabs, "배당")
+        tabs.addTab(tool_tabs, "도구")
         tabs.addTab(holw, "휴장일")
         lay.addWidget(tabs)
 
@@ -1238,8 +1442,18 @@ class MainWindow(QMainWindow):
         for _w, (_key, _p) in self.side_panels.items():
             _p.setVisible(self.db.get_setting(f"hide_panel_{_key}", "0") != "1")
         tabs.currentChanged.connect(lambda *_: self.update_panel_btn())
+        for nt in self.nested_tabs:
+            nt.currentChanged.connect(lambda *_: self.update_panel_btn())
         self.update_panel_btn()
         self.setCentralWidget(root)
+
+        menu = self.menuBar().addMenu("파일")
+        menu.addAction("보유 목록 내보내기 (CSV)…", self.export_csv)
+        menu.addSeparator()
+        menu.addAction("데이터 백업 만들기…", self.backup_db)
+        menu.addAction("백업에서 복원…", self.restore_db)
+        menu.addSeparator()
+        menu.addAction("종료", self.close)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -1259,11 +1473,16 @@ class MainWindow(QMainWindow):
         self.worker.done.connect(self.on_prices)
         self.worker.start()
 
-    def on_prices(self, prices, divs, upcoming, stats):
+    def on_prices(self, prices, divs, upcoming, stats, series):
         self.prices = prices
         self.divs = divs
         self.upcoming = upcoming
         self.stats = stats
+        self.series = series
+        try:
+            self.save_snapshot()  # 자산 추이: 하루 한 번 기록
+        except Exception:
+            pass
         self.render()
         if self.need_autosize and self.table.rowCount():
             self.autosize_cols()
@@ -1272,7 +1491,7 @@ class MainWindow(QMainWindow):
             f"지연 시세 · 마지막 갱신 {datetime.now():%H:%M:%S} · 5분마다 자동 갱신")
 
     # ----- 정렬 / 순서 이동 -----
-    NUMERIC_COLS = (5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17)
+    NUMERIC_COLS = (5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20)
 
     def calc(self, h, fx):
         """정렬용 계산값 (render와 같은 방식)."""
@@ -1307,6 +1526,9 @@ class MainWindow(QMainWindow):
                 8: c["cost"], 9: c["value"], 10: c["pl"], 11: c["ret"],
                 12: h["currency"] or "", 13: c["value"], 14: c["yld"],
                 15: c["per"], 16: c["pbr"], 17: c["roe"],
+                18: h["target"] or None,
+                19: (h["target"] / c["price"] - 1) * 100 if h["target"] and c["price"] else None,
+                20: h["stop"] or None, 21: h["note"] or "",
             }[col]
 
         keyed = [(val(h, self.calc(h, fx)), h) for h in holdings]
@@ -1397,6 +1619,10 @@ class MainWindow(QMainWindow):
             return
         self.reorder(r, new + 1 if delta > 0 else new)
 
+    def on_tax_changed(self, *_):
+        self.db.set_setting("div_aftertax", "1" if self.tax_chk.isChecked() else "0")
+        self.render()
+
     # ----- 장 상태 / 휴장일 -----
     def update_market_status(self, now=None):
         now = now or datetime.now(timezone.utc)
@@ -1471,9 +1697,794 @@ class MainWindow(QMainWindow):
         if entries and self.hol_cols.need_autosize:
             self.hol_cols.autosize()
 
+    # ===================== 새 기능: 공통 그래프 도우미 =====================
+    def make_line_chart(self, title, lines, y_fmt="%.0f"):
+        """lines=[(이름, [(날짜 'YYYY-MM-DD', 값), ...], 색)] → 날짜 축 선 그래프"""
+        chart = QChart()
+        chart.setTitle(title)
+        xs, ys = [], []
+        for name, pts, color in lines:
+            ser = QLineSeries()
+            ser.setName(name)
+            pen = ser.pen()
+            pen.setColor(QColor(color))
+            pen.setWidth(2)
+            ser.setPen(pen)
+            for d, v in pts:
+                ms = int(datetime.strptime(d, "%Y-%m-%d").replace(
+                    hour=12, tzinfo=timezone.utc).timestamp() * 1000)
+                ser.append(ms, float(v))
+                xs.append(ms)
+                ys.append(float(v))
+            chart.addSeries(ser)
+        ax = QDateTimeAxis()
+        ax.setFormat("yy.MM.dd")
+        ax.setTickCount(6)
+        ay = QValueAxis()
+        ay.setLabelFormat(y_fmt)
+        chart.addAxis(ax, Qt.AlignBottom)
+        chart.addAxis(ay, Qt.AlignLeft)
+        for ser in chart.series():
+            ser.attachAxis(ax)
+            ser.attachAxis(ay)
+        if xs:
+            lo, hi = min(xs), max(xs)
+            if hi == lo:
+                hi = lo + 86400000
+            ax.setRange(QDateTime.fromMSecsSinceEpoch(lo), QDateTime.fromMSecsSinceEpoch(hi))
+        if ys:
+            lo, hi = min(ys), max(ys)
+            pad = (hi - lo) * 0.08 or max(abs(hi) * 0.05, 1.0)
+            ay.setRange(lo - pad, hi + pad)
+        chart.legend().setAlignment(Qt.AlignBottom)
+        return chart
+
+    def make_xy_chart(self, title, lines, y_fmt="%.0f", x_title="연차"):
+        """lines=[(이름, [(x, y), ...], 색)] → 숫자 축 선 그래프 (x는 연차 등)"""
+        chart = QChart()
+        chart.setTitle(title)
+        xs, ys = [], []
+        for name, pts, color in lines:
+            ser = QLineSeries()
+            ser.setName(name)
+            pen = ser.pen()
+            pen.setColor(QColor(color))
+            pen.setWidth(2)
+            ser.setPen(pen)
+            for x, y in pts:
+                ser.append(float(x), float(y))
+                xs.append(float(x))
+                ys.append(float(y))
+            chart.addSeries(ser)
+        ax = QValueAxis()
+        ax.setLabelFormat("%d")
+        ax.setTitleText(x_title)
+        ay = QValueAxis()
+        ay.setLabelFormat(y_fmt)
+        chart.addAxis(ax, Qt.AlignBottom)
+        chart.addAxis(ay, Qt.AlignLeft)
+        for ser in chart.series():
+            ser.attachAxis(ax)
+            ser.attachAxis(ay)
+        if xs:
+            lo, hi = min(xs), max(xs)
+            ax.setRange(lo, hi if hi > lo else lo + 1)
+            ax.setTickCount(int(min(max(hi - lo + 1, 2), 11)))
+        if ys:
+            lo, hi = min(ys), max(ys)
+            pad = (hi - lo) * 0.08 or max(abs(hi) * 0.05, 1.0)
+            ay.setRange(max(lo - pad, 0) if lo >= 0 else lo - pad, hi + pad)
+        chart.legend().setAlignment(Qt.AlignBottom)
+        return chart
+
+    # ===================== 자산 추이 =====================
+    def build_trend_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("기간"))
+        self.trend_period = QComboBox()
+        self.trend_period.addItems(["1개월", "3개월", "6개월", "1년", "전체"])
+        self.trend_period.setCurrentIndex(4)
+        bar.addWidget(self.trend_period)
+        bar.addStretch()
+        v.addLayout(bar)
+        self.trend_label = QLabel()
+        self.trend_label.setTextFormat(Qt.RichText)
+        self.trend_label.setWordWrap(True)
+        self.trend_label.setStyleSheet(
+            "background:#f6f8fa; border:1px solid #d0d7de; border-radius:8px; padding:10px;")
+        v.addWidget(self.trend_label)
+        self.trend_view = QChartView()
+        self.trend_view.setRenderHint(QPainter.Antialiasing)
+        self.trend_view.setMinimumHeight(260)
+        v.addWidget(self.trend_view, 3)
+        self.trend_table = QTableWidget(0, 5)
+        self.trend_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.trend_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        v.addWidget(self.trend_table, 2)
+        note = QLabel("시세를 불러올 때 하루에 한 번(같은 날은 덮어쓰기) 자동으로 기록돼요. 총 평가금액의 변화에는 "
+                      "추가로 넣은 투자금도 포함되니, 투자금 선과 함께 보면 '내가 넣은 돈'과 '불어난 금액'을 구분할 수 있어요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#666; font-size:11px;")
+        v.addWidget(note)
+        self.trend_period.currentIndexChanged.connect(lambda *_: self.render_trend())
+        return w
+
+    def save_snapshot(self):
+        """시세를 정상으로 받았을 때 하루 한 번(같은 날은 덮어쓰기) 자산을 기록해요."""
+        fx = self.prices.get("KRW=X")
+        rows = self.db.q("SELECT * FROM holdings")
+        if not fx or not rows:
+            return
+        for h in rows:  # 시세를 못 받은 종목이 있으면 기록하지 않음 (값이 잘못 떨어져 보이는 것을 방지)
+            if h["ticker"] and not ((h["manual_price"] or 0) > 0) and not self.prices.get(h["ticker"]):
+                return
+        by = {}
+        for h in rows:
+            c = self.calc(h, fx)
+            for key in (h["portfolio_id"], 0):
+                a = by.setdefault(key, [0.0, 0.0])
+                a[0] += c["value"]
+                a[1] += c["cost"]
+        today = date.today().isoformat()
+        for key, (val, cost) in by.items():
+            self.db.c.execute(
+                "INSERT OR REPLACE INTO asset_history(date,pf,total,invested,fx) VALUES(?,?,?,?,?)",
+                (today, key, val, cost, fx))
+        self.db.c.commit()
+
+    def render_trend(self):
+        pf = 0 if self.pid() is None else self.pid()
+        rows = self.db.q("SELECT date,total,invested,fx FROM asset_history WHERE pf=? ORDER BY date", (pf,))
+        days = {0: 30, 1: 91, 2: 182, 3: 365}.get(self.trend_period.currentIndex())
+        if days:
+            cutoff = (date.today() - timedelta(days=days)).isoformat()
+            rows = [r for r in rows if r["date"] >= cutoff]
+        usd = self.usd()
+        unit = "USD" if usd else "원"
+
+        def cv(r, key):
+            return r[key] / r["fx"] if usd and r["fx"] else r[key]
+
+        self.trend_table.setHorizontalHeaderLabels(
+            ["날짜", f"총 평가금액({unit})", f"투자금({unit})", f"평가 손익({unit})", "수익률(%)"])
+        if not rows:
+            self.trend_label.setText("아직 기록이 없어요. 시세를 불러오면 오늘 값이 기록되고, 매일 쌓여요.")
+            self.trend_view.setChart(self.make_line_chart("자산 추이", []))
+            self.trend_table.setRowCount(0)
+            return
+        tot = [(r["date"], cv(r, "total")) for r in rows]
+        inv = [(r["date"], cv(r, "invested")) for r in rows]
+        first, last = tot[0][1], tot[-1][1]
+        diff = last - first
+        pct = diff / first * 100 if first else 0.0
+        hi = max(tot, key=lambda t: t[1])
+        lo = min(tot, key=lambda t: t[1])
+        fm = (lambda x: f"${x:,.2f}") if usd else (lambda x: f"{x:,.0f}원")
+        self.trend_label.setText(
+            f"<b>기록 {len(rows)}일</b> ({rows[0]['date']} ~ {rows[-1]['date']}) &nbsp;·&nbsp; "
+            f"<b>시작</b> {fm(first)} → <b>현재</b> {fm(last)} ({'+' if diff >= 0 else '-'}{fm(abs(diff))}, "
+            f"{pct:+.1f}%)<br><b>최고</b> {fm(hi[1])} ({hi[0]}) &nbsp;·&nbsp; <b>최저</b> {fm(lo[1])} ({lo[0]})")
+        self.trend_view.setChart(self.make_line_chart(
+            f"자산 추이 ({unit})", [("총 평가금액", tot, "#4E79A7"), ("투자금", inv, "#BAB0AC")],
+            "%.0f" if not usd else "%.0f"))
+        show = rows[::-1][:120]
+        self.trend_table.setRowCount(len(show))
+        for i, r in enumerate(show):
+            t, c = cv(r, "total"), cv(r, "invested")
+            pl = t - c
+            rr = pl / c * 100 if c else 0.0
+            col = UP if pl > 0 else DOWN if pl < 0 else None
+            vals = [cell(r["date"], False), cell(f"{t:,.2f}" if usd else f"{t:,.0f}"),
+                    cell(f"{c:,.2f}" if usd else f"{c:,.0f}"),
+                    cell(f"{pl:,.2f}" if usd else f"{pl:,.0f}", color=col), cell(f"{rr:+.2f}", color=col)]
+            for j, it in enumerate(vals):
+                self.trend_table.setItem(i, j, it)
+
+    # ===================== 리스크 분석 =====================
+    RISK_HEAD = ["종목", "비중(%)", "변동성(연,%)", "최대낙폭(%)", "샤프", "베타(시장 대비)", "1년 수익률(%)"]
+
+    def build_risk_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        self.risk_label = QLabel()
+        self.risk_label.setTextFormat(Qt.RichText)
+        self.risk_label.setWordWrap(True)
+        self.risk_label.setStyleSheet(
+            "background:#f6f8fa; border:1px solid #d0d7de; border-radius:8px; padding:10px; font-size:14px;")
+        v.addWidget(self.risk_label)
+        self.risk_table = QTableWidget(0, len(self.RISK_HEAD))
+        self.risk_table.setHorizontalHeaderLabels(self.RISK_HEAD)
+        self.risk_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.risk_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        v.addWidget(self.risk_table, 3)
+        v.addWidget(QLabel("종목 간 상관관계 (빨강=같이 움직임, 파랑=반대로 움직임, 흰색=무관)"))
+        self.corr_table = QTableWidget(0, 0)
+        self.corr_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.corr_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        v.addWidget(self.corr_table, 3)
+        note = QLabel("최근 약 1년 일별 종가 기준의 참고용 지표예요(환율 변동은 반영하지 않음). 베타는 미국 종목은 S&P500, "
+                      "한국 종목은 코스피 대비예요. 포트폴리오 값은 현재 보유 비중을 그대로 가정해 계산해요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#666; font-size:11px;")
+        v.addWidget(note)
+        return w
+
+    @staticmethod
+    def heat_color(c):
+        if c is None:
+            return None
+        c = max(-1.0, min(1.0, c))
+        if c >= 0:
+            return QColor(255, int(255 - 130 * c), int(255 - 130 * c))
+        return QColor(int(255 + 130 * c), int(255 + 130 * c), 255)
+
+    def render_risk(self):
+        agg = {}
+        for r in self.last_rows:
+            t = r["ticker"]
+            ser = self.series.get(t) if t else None
+            if not ser or len(ser) < 40:
+                continue
+            a = agg.setdefault(t, dict(name=r["name"], value=0.0, market=r["market"], ser=ser))
+            a["value"] += r["value"]
+        items = sorted(agg.items(), key=lambda kv: -kv[1]["value"])
+        tv = self.last_tv
+        if not items:
+            self.risk_label.setText("시세를 불러오면 계산돼요. (티커가 있고 시세 기록이 충분한 종목만 대상이에요.)")
+            self.risk_table.setRowCount(0)
+            self.corr_table.setRowCount(0)
+            self.corr_table.setColumnCount(0)
+            return
+        bench = {"미국": series_returns(self.series.get("^GSPC") or []),
+                 "한국": series_returns(self.series.get("^KS11") or [])}
+        cov = sum(a["value"] for _, a in items)
+        parts, rows_out, wvol = [], [], 0.0
+        for t, a in items:
+            rets = series_returns(a["ser"])
+            a["rets"] = rets
+            vals = [x for _, x in rets]
+            vol = ann_vol(vals)
+            a["vol"] = vol
+            wvol += a["value"] * vol
+            bt = None
+            if bench.get(a["market"]):
+                xs, ys = align_returns(rets, bench[a["market"]])
+                bt = beta_of(xs, ys)
+            r1y = (self.stats.get(t) or {}).get("ret1y")
+            rows_out.append((a["name"], a["value"] / tv * 100 if tv else 0.0, vol,
+                             max_dd([c for _, c in a["ser"]]), sharpe_ratio(vals), bt, r1y))
+            parts.append((a["value"], rets))
+        wvol /= cov if cov else 1
+        port = blend_returns(parts)
+        pv = [x for _, x in port]
+        pvol = ann_vol(pv)
+        pidx = cum_index(port)
+        pmdd = max_dd([100.0] + [x for _, x in pidx])
+        psh = sharpe_ratio(pv)
+        pb = {}
+        for k, key in (("S&P500", "미국"), ("코스피", "한국")):
+            xs, ys = align_returns(port, bench[key]) if bench[key] else ([], [])
+            pb[k] = beta_of(xs, ys)
+
+        def f2(x):
+            return f"{x:.2f}" if x is not None else "-"
+
+        self.risk_label.setText(
+            f"<b>포트폴리오 변동성(연)</b> {pvol:.1f}% &nbsp;·&nbsp; <b>최대낙폭</b> {pmdd:.1f}% &nbsp;·&nbsp; "
+            f"<b>샤프</b> {f2(psh)} &nbsp;·&nbsp; <b>베타</b> S&P500 {f2(pb['S&P500'])} / 코스피 {f2(pb['코스피'])}"
+            f"<br>개별 종목 평균 변동성 {wvol:.1f}% → 합친 변동성 {pvol:.1f}% "
+            f"(<b>분산 효과 {wvol - pvol:+.1f}%p</b>) &nbsp;·&nbsp; "
+            f"<span style='color:#666'>계산에 포함된 자산: 평가금액의 {cov / tv * 100 if tv else 0:.0f}%</span>")
+        self.risk_table.setRowCount(len(rows_out))
+        for i, (nm, wt, vol, mdd, sh, bt, r1y) in enumerate(rows_out):
+            col = UP if r1y and r1y > 0 else DOWN if r1y and r1y < 0 else None
+            vals = [cell(nm, False), cell(f"{wt:.1f}"), cell(f"{vol:.1f}"), cell(f"{mdd:.1f}", color=DOWN),
+                    cell(f2(sh)), cell(f2(bt)), cell(f"{r1y:+.1f}" if r1y is not None else "-", color=col)]
+            for j, it in enumerate(vals):
+                self.risk_table.setItem(i, j, it)
+        top = items[:12]
+        names = [(a["name"] if len(a["name"]) <= 7 else a["name"][:6] + "…") for _, a in top]
+        n = len(top)
+        self.corr_table.setRowCount(n)
+        self.corr_table.setColumnCount(n)
+        self.corr_table.setHorizontalHeaderLabels(names)
+        self.corr_table.setVerticalHeaderLabels(names)
+        for i in range(n):
+            for j in range(n):
+                if i == j:
+                    c = 1.0
+                else:
+                    xs, ys = align_returns(top[i][1]["rets"], top[j][1]["rets"])
+                    c = corr_of(xs, ys)
+                it = cell(f"{c:.2f}" if c is not None else "-", False)
+                hc = self.heat_color(c)
+                if hc is not None:
+                    it.setBackground(hc)
+                self.corr_table.setItem(i, j, it)
+
+    # ===================== 벤치마크 비교 =====================
+    def build_bench_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("기간"))
+        self.bench_period = QComboBox()
+        self.bench_period.addItems(["1개월", "3개월", "6개월", "1년"])
+        self.bench_period.setCurrentIndex(3)
+        bar.addWidget(self.bench_period)
+        bar.addStretch()
+        v.addLayout(bar)
+        self.bench_view = QChartView()
+        self.bench_view.setRenderHint(QPainter.Antialiasing)
+        self.bench_view.setMinimumHeight(280)
+        v.addWidget(self.bench_view, 3)
+        self.bench_table = QTableWidget(0, 5)
+        self.bench_table.setHorizontalHeaderLabels(["", "1개월(%)", "3개월(%)", "6개월(%)", "1년(%)"])
+        self.bench_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.bench_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        v.addWidget(self.bench_table, 1)
+        note = QLabel("내 포트폴리오는 '지금 보유한 종목과 비중을 과거에도 그대로 들고 있었다면'이라고 가정한 참고용 값이에요. "
+                      "실제 매매 시점, 환율 변동, 배당은 반영하지 않아요. 벤치마크는 S&P500과 코스피예요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#666; font-size:11px;")
+        v.addWidget(note)
+        self.bench_period.currentIndexChanged.connect(lambda *_: self.render_bench())
+        return w
+
+    @staticmethod
+    def period_return(series, days):
+        """[(날짜, 값)]에서 최근 days일 수익률(%)."""
+        if len(series) < 2:
+            return None
+        last_d = datetime.strptime(series[-1][0], "%Y-%m-%d")
+        target = (last_d - timedelta(days=days)).strftime("%Y-%m-%d")
+        prev = [v for d, v in series if d <= target]
+        return (series[-1][1] / prev[-1] - 1) * 100 if prev and prev[-1] else None
+
+    def render_bench(self):
+        days = {0: 30, 1: 91, 2: 182, 3: 365}[self.bench_period.currentIndex()]
+        cutoff = (date.today() - timedelta(days=days)).isoformat()
+        parts = []
+        for r in self.last_rows:
+            t = r["ticker"]
+            ser = self.series.get(t) if t else None
+            if ser and len(ser) > 20:
+                parts.append((r["value"], series_returns(ser)))
+        full = cum_index(blend_returns(parts))
+        lines, rows = [], []
+        names = [("내 포트폴리오", full, "#4E79A7"),
+                 ("S&P500", self.series.get("^GSPC") or [], "#E15759"),
+                 ("코스피", self.series.get("^KS11") or [], "#59A14F")]
+        for nm, ser, color in names:
+            win = [(d, v) for d, v in ser if d >= cutoff]
+            if len(win) >= 2:
+                base = win[0][1]
+                lines.append((nm, [(d, v / base * 100) for d, v in win], color))
+            rows.append((nm, [self.period_return(ser, dd) for dd in (30, 91, 182, 365)]))
+        self.bench_view.setChart(self.make_line_chart("기간 수익률 비교 (시작=100)", lines, "%.0f"))
+        self.bench_table.setRowCount(len(rows))
+        for i, (nm, rets) in enumerate(rows):
+            cells = [cell(nm, False)]
+            for x in rets:
+                col = UP if x and x > 0 else DOWN if x and x < 0 else None
+                cells.append(cell(f"{x:+.1f}" if x is not None else "-", color=col))
+            for j, it in enumerate(cells):
+                self.bench_table.setItem(i, j, it)
+
+    # ===================== 리밸런싱 도우미 =====================
+    REB_HEAD = ["항목", "현재 금액(원)", "현재 비중(%)", "목표 비중(%) ✎", "차이(%p)",
+                "조정 금액(원) (+매수 / -매도)", "조정 수량"]
+
+    def build_rebalance_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("기준"))
+        self.reb_mode = QComboBox()
+        self.reb_mode.addItems(["자산군별", "종목별"])
+        bar.addWidget(self.reb_mode)
+        bar.addWidget(QLabel("추가 투자금"))
+        self.reb_cash = QDoubleSpinBox()
+        self.reb_cash.setRange(0, 1e12)
+        self.reb_cash.setDecimals(2)
+        self.reb_cash.setToolTip("이번에 새로 넣을 돈이 있으면 입력하세요 (표시 통화 기준)")
+        bar.addWidget(self.reb_cash)
+        for text, how in (("현재 비중으로 채우기", "cur"), ("동일 비중", "eq"), ("목표 비우기", "clear")):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _=False, how=how: self.reb_fill(how))
+            bar.addWidget(b)
+        bar.addStretch()
+        v.addLayout(bar)
+        self.reb_label = QLabel()
+        self.reb_label.setTextFormat(Qt.RichText)
+        self.reb_label.setWordWrap(True)
+        v.addWidget(self.reb_label)
+        self.reb_table = QTableWidget(0, len(self.REB_HEAD))
+        self.reb_table.setHorizontalHeaderLabels(self.REB_HEAD)
+        self.reb_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        v.addWidget(self.reb_table, 1)
+        note = QLabel("'목표 비중' 칸을 더블클릭해서 숫자(%)를 입력하세요. 조정 금액이 +면 더 사야 하고, -면 줄여야 해요. "
+                      "추가 투자금을 넣으면 그 돈까지 포함해서 계산해요. 참고용 계산이며 세금·수수료는 반영하지 않아요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#666; font-size:11px;")
+        v.addWidget(note)
+        self._reb_busy = False
+        self.reb_table.itemChanged.connect(self.on_reb_edit)
+        self.reb_mode.currentIndexChanged.connect(lambda *_: self.render_rebalance())
+        self.reb_cash.valueChanged.connect(lambda *_: self.render_rebalance())
+        return w
+
+    def reb_key(self):
+        return f"reb_{'all' if self.pid() is None else self.pid()}_{self.reb_mode.currentIndex()}"
+
+    def reb_items(self):
+        mode = self.reb_mode.currentIndex()
+        fx = self.last_fx
+        agg = {}
+        for r in self.last_rows:
+            k = r["category"] if mode == 0 else r["name"]
+            a = agg.setdefault(k, dict(value=0.0, price=None, rate=1.0))
+            a["value"] += r["value"]
+            a["price"] = r["price"]
+            a["rate"] = fx if r["currency"] == "USD" else 1.0
+        items = sorted(((k, a["value"]) for k, a in agg.items()), key=lambda kv: -kv[1])
+        return items, agg
+
+    def reb_targets_load(self):
+        try:
+            return json.loads(self.db.get_setting(self.reb_key(), "{}"))
+        except Exception:
+            return {}
+
+    def render_rebalance(self):
+        fx = self.last_fx
+        mode = self.reb_mode.currentIndex()
+        items, agg = self.reb_items()
+        targets = self.reb_targets_load()
+        cash_krw = self.reb_cash.value() * (fx if self.usd() else 1.0)
+        plan = rebalance_plan(items, targets, cash_krw)
+        unit = "USD" if self.usd() else "원"
+        heads = [t.replace("(원)", f"({unit})") for t in self.REB_HEAD]
+        heads[0] = "자산군" if mode == 0 else "종목"
+        self._reb_busy = True
+        try:
+            self.reb_table.setHorizontalHeaderLabels(heads)
+            self.reb_table.setRowCount(len(plan))
+            for i, (k, val, cur, t, diff, adj) in enumerate(plan):
+                row = [ro(cell(k, False)), ro(cell(self.num(val, fx))), ro(cell(f"{cur:.1f}")),
+                       cell(f"{t:.1f}" if t is not None else "")]
+                if diff is None:
+                    row += [ro(cell("-")), ro(cell("-")), ro(cell("-"))]
+                else:
+                    col = UP if adj > 0 else DOWN if adj < 0 else None
+                    sign = "+" if adj > 0 else ""
+                    qty_txt = "-"
+                    a = agg.get(k)
+                    if mode == 1 and a and a["price"]:
+                        qty_txt = f"{adj / (a['price'] * a['rate']):+,.2f}"
+                    row += [ro(cell(f"{diff:+.1f}", color=col)), ro(cell(f"{sign}{self.num(adj, fx)}", color=col)),
+                            ro(cell(qty_txt))]
+                for j, it in enumerate(row):
+                    self.reb_table.setItem(i, j, it)
+        finally:
+            self._reb_busy = False
+        tsum = sum(targets.get(k, 0.0) for k, _ in items)
+        if not items:
+            self.reb_label.setText("보유 종목을 추가하면 계산할 수 있어요.")
+        else:
+            ok = abs(tsum - 100) < 0.05
+            color = "#2e7d32" if ok else "#c62828"
+            hint = "합계가 맞아요" if ok else ("합계가 100%가 되도록 맞춰 주세요" if targets else "목표 비중을 입력해 보세요")
+            self.reb_label.setText(f"<b>목표 비중 합계</b> <span style='color:{color}'>{tsum:.1f}%</span> ({hint})")
+
+    def on_reb_edit(self, item):
+        if self._reb_busy or item.column() != 3:
+            return
+        key_item = self.reb_table.item(item.row(), 0)
+        if key_item is None:
+            return
+        targets = self.reb_targets_load()
+        text = item.text().replace("%", "").strip()
+        if text == "":
+            targets.pop(key_item.text(), None)
+        else:
+            try:
+                targets[key_item.text()] = float(text)
+            except ValueError:
+                QTimer.singleShot(0, self.render_rebalance)
+                return
+        self.db.set_setting(self.reb_key(), json.dumps(targets))
+        QTimer.singleShot(0, self.render_rebalance)
+
+    def reb_fill(self, how):
+        items, _ = self.reb_items()
+        total = sum(v for _, v in items)
+        if how == "cur" and total:
+            targets = {k: round(v / total * 100, 1) for k, v in items}
+        elif how == "eq" and items:
+            targets = {k: round(100.0 / len(items), 1) for k, _ in items}
+        else:
+            targets = {}
+        self.db.set_setting(self.reb_key(), json.dumps(targets))
+        self.render_rebalance()
+
+    # ===================== 시나리오 시뮬레이션 =====================
+    def build_scenario_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        form = QFormLayout()
+        self.sc_fx, self.sc_us, self.sc_kr, self.sc_ot = (QDoubleSpinBox() for _ in range(4))
+        for sp, label in ((self.sc_fx, "환율(달러/원) 변화"), (self.sc_us, "미국 종목 주가 변화"),
+                          (self.sc_kr, "한국 종목 주가 변화"), (self.sc_ot, "기타(금·채권 등) 변화")):
+            sp.setRange(-90, 500)
+            sp.setDecimals(1)
+            sp.setSuffix(" %")
+            sp.setSingleStep(1.0)
+            sp.valueChanged.connect(lambda *_: self.render_scenario())
+            form.addRow(label, sp)
+        v.addLayout(form)
+        bar = QHBoxLayout()
+        for text, args in (("환율 +10%", dict(fxp=10)), ("환율 -10%", dict(fxp=-10)),
+                           ("미국 -20%", dict(us=-20)), ("한국 -20%", dict(kr=-20)),
+                           ("모두 -10%", dict(us=-10, kr=-10, ot=-10)), ("초기화", {})):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _=False, args=args: self.scen_preset(**args))
+            bar.addWidget(b)
+        bar.addStretch()
+        v.addLayout(bar)
+        self.sc_label = QLabel()
+        self.sc_label.setTextFormat(Qt.RichText)
+        self.sc_label.setWordWrap(True)
+        self.sc_label.setStyleSheet(
+            "background:#f6f8fa; border:1px solid #d0d7de; border-radius:8px; padding:10px; font-size:15px;")
+        v.addWidget(self.sc_label)
+        self.sc_table = QTableWidget(0, 5)
+        self.sc_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.sc_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        v.addWidget(self.sc_table, 1)
+        note = QLabel("'만약 ~라면' 가정으로 계산한 참고용 값이에요. 달러 자산은 환율이 오르면 원화 가치가 같이 올라가요. "
+                      "예측이 아니라 내 자산이 어디에 민감한지 보는 용도예요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#666; font-size:11px;")
+        v.addWidget(note)
+        return w
+
+    def scen_preset(self, fxp=0, us=0, kr=0, ot=0):
+        for sp, val in ((self.sc_fx, fxp), (self.sc_us, us), (self.sc_kr, kr), (self.sc_ot, ot)):
+            sp.blockSignals(True)
+            sp.setValue(val)
+            sp.blockSignals(False)
+        self.render_scenario()
+
+    def render_scenario(self):
+        fx = self.last_fx
+        fxp = self.sc_fx.value()
+        mk = {"미국": self.sc_us.value(), "한국": self.sc_kr.value(), "기타": self.sc_ot.value()}
+        res = scenario_values(self.last_rows, fxp, mk)
+        t0 = sum(h["value"] for h, _, _ in res)
+        t1 = sum(v for _, v, _ in res)
+        c0 = sum(h["cost"] for h, _, _ in res)
+        c1 = sum(c for _, _, c in res)
+        diff = t1 - t0
+        pct = diff / t0 * 100 if t0 else 0.0
+        col = "#d32f2f" if diff > 0 else "#1976d2" if diff < 0 else "#000"
+        sign = "+" if diff >= 0 else "-"
+        self.sc_label.setText(
+            f"환율 {fx:,.0f}원 → <b>{fx * (1 + fxp / 100):,.0f}원</b><br>"
+            f"총 평가금액 {self.money(t0, fx)} → <b>{self.money(t1, fx)}</b> "
+            f"<span style='color:{col}'>({sign}{self.money(abs(diff), fx)}, {pct:+.1f}%)</span><br>"
+            f"평가 손익 {self.money(t0 - c0, fx)} → <b>{self.money(t1 - c1, fx)}</b>")
+        unit = "USD" if self.usd() else "원"
+        self.sc_table.setHorizontalHeaderLabels(
+            ["시장", f"현재({unit})", f"시나리오({unit})", f"변화({unit})", "비중 (현재 → 시나리오)"])
+        by = {}
+        for h, v, _ in res:
+            a = by.setdefault(h["market"], [0.0, 0.0])
+            a[0] += h["value"]
+            a[1] += v
+        order = [m for m in ("미국", "한국", "기타") if m in by] + [m for m in by if m not in ("미국", "한국", "기타")]
+        self.sc_table.setRowCount(len(order))
+        for i, m in enumerate(order):
+            a0, a1 = by[m]
+            d = a1 - a0
+            c = UP if d > 0 else DOWN if d < 0 else None
+            vals = [cell(m, False), cell(self.num(a0, fx)), cell(self.num(a1, fx)),
+                    cell(("+" if d > 0 else "") + self.num(d, fx), color=c),
+                    cell(f"{(a0 / t0 * 100 if t0 else 0):.1f}% → {(a1 / t1 * 100 if t1 else 0):.1f}%", False)]
+            for j, it in enumerate(vals):
+                self.sc_table.setItem(i, j, it)
+
+    # ===================== 배당 목표 · 재투자 시뮬레이션 =====================
+    GOAL_HEAD = ["연차", "평가금액(원)", "연 배당금(원)", "월 평균(원)", "누적 배당(원)",
+                 "연 배당금 · 재투자 안 함(원)", "누적 배당 · 재투자 안 함(원)"]
+
+    def build_goal_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("월 목표 배당금"))
+        self.goal_spin = QDoubleSpinBox()
+        self.goal_spin.setRange(0, 1e12)
+        self.goal_spin.setDecimals(2)
+        self.goal_spin.valueChanged.connect(self.on_goal_changed)
+        row.addWidget(self.goal_spin)
+        self.goal_bar = QProgressBar()
+        self.goal_bar.setRange(0, 100)
+        row.addWidget(self.goal_bar, 1)
+        v.addLayout(row)
+        self.goal_label = QLabel()
+        self.goal_label.setTextFormat(Qt.RichText)
+        self.goal_label.setWordWrap(True)
+        self.goal_label.setStyleSheet(
+            "background:#f6f8fa; border:1px solid #d0d7de; border-radius:8px; padding:10px;")
+        v.addWidget(self.goal_label)
+        form = QHBoxLayout()
+        self.sim_years = QSpinBox()
+        self.sim_years.setRange(1, 40)
+        self.sim_years.setValue(10)
+        self.sim_g, self.sim_dg, self.sim_contrib = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
+        for sp, val in ((self.sim_g, 5.0), (self.sim_dg, 3.0)):
+            sp.setRange(-50, 100)
+            sp.setDecimals(1)
+            sp.setSuffix(" %")
+            sp.setValue(val)
+        self.sim_contrib.setRange(0, 1e12)
+        self.sim_contrib.setDecimals(2)
+        for label, wd in (("기간(년)", self.sim_years), ("연 주가 상승률", self.sim_g),
+                          ("연 배당 성장률", self.sim_dg), ("매년 추가 투자금", self.sim_contrib)):
+            form.addWidget(QLabel(label))
+            form.addWidget(wd)
+        form.addStretch()
+        v.addLayout(form)
+        self.goal_view = QChartView()
+        self.goal_view.setRenderHint(QPainter.Antialiasing)
+        self.goal_view.setMinimumHeight(240)
+        v.addWidget(self.goal_view, 2)
+        self.goal_table = QTableWidget(0, len(self.GOAL_HEAD))
+        self.goal_table.setHorizontalHeaderLabels(self.GOAL_HEAD)
+        self.goal_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.goal_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        v.addWidget(self.goal_table, 2)
+        note = QLabel("현재 보유 종목의 향후 12개월 배당 합계(배당 일정 탭의 세전/세후 선택을 따라요)를 출발점으로, 위 가정이 "
+                      "매년 그대로 이어진다고 보고 계산한 참고용 시뮬레이션이에요. 실제 결과는 달라질 수 있어요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#666; font-size:11px;")
+        v.addWidget(note)
+        for sp in (self.sim_years, self.sim_g, self.sim_dg, self.sim_contrib):
+            sp.valueChanged.connect(lambda *_: self.render_goal())
+        return w
+
+    def on_goal_changed(self, val):
+        fx = self.last_fx
+        krw = val * (fx if self.usd() else 1.0)
+        self.db.set_setting("goal_monthly_krw", str(krw))
+        self.render_goal()
+
+    def render_goal(self):
+        fx, tv = self.last_fx, self.last_tv
+        post = self.tax_chk.isChecked()
+        d_year = self.div_post_total if post else self.div_pre_total
+        monthly = d_year / 12.0
+        try:
+            goal = float(self.db.get_setting("goal_monthly_krw", "0") or 0)
+        except ValueError:
+            goal = 0.0
+        self.goal_spin.blockSignals(True)
+        self.goal_spin.setValue(goal / fx if self.usd() else goal)
+        self.goal_spin.blockSignals(False)
+        tag = "세후" if post else "세전"
+        if goal > 0:
+            pct = monthly / goal * 100
+            self.goal_bar.setValue(int(max(0, min(100, pct))))
+            msg = (f"현재 예상 월 평균 배당금({tag}) <b>{self.money(monthly, fx)}</b> / 목표 "
+                   f"<b>{self.money(goal, fx)}</b> → <b>{pct:.0f}%</b> 달성")
+            yld = d_year / tv if tv else 0
+            if monthly < goal and yld > 0:
+                need = (goal - monthly) * 12 / yld
+                msg += (f"<br>월 {self.money(goal - monthly, fx)}이 더 필요해요. 지금 배당수익률({yld * 100:.1f}%) "
+                        f"그대로라면 약 <b>{self.money(need, fx)}</b>을 더 투자해야 해요.")
+            self.goal_label.setText(msg)
+        else:
+            self.goal_bar.setValue(0)
+            self.goal_label.setText(f"현재 예상 월 평균 배당금({tag}) <b>{self.money(monthly, fx)}</b> "
+                                    f"— 월 목표 배당금을 입력해 보세요.")
+        years = self.sim_years.value()
+        contrib = self.sim_contrib.value() * (fx if self.usd() else 1.0)
+        args = (tv, d_year, years, self.sim_g.value() / 100, self.sim_dg.value() / 100, contrib)
+        a1 = simulate_dividends(*args, True)
+        a0 = simulate_dividends(*args, False)
+        unit = "USD" if self.usd() else "원"
+        self.goal_table.setHorizontalHeaderLabels([t.replace("(원)", f"({unit})") for t in self.GOAL_HEAD])
+        self.goal_table.setRowCount(len(a1))
+        for i, ((t, val, div, cum), (_, _, div0, cum0)) in enumerate(zip(a1, a0)):
+            vals = [cell(f"{t}년 후", False), cell(self.num(val, fx)), cell(self.num(div, fx)),
+                    cell(self.num(div / 12, fx)), cell(self.num(cum, fx)),
+                    cell(self.num(div0, fx)), cell(self.num(cum0, fx))]
+            for j, it in enumerate(vals):
+                self.goal_table.setItem(i, j, it)
+        conv = (lambda x: x / fx) if self.usd() else (lambda x: x)
+        self.goal_view.setChart(self.make_xy_chart(
+            f"연 배당금 전망 ({unit}, {tag})",
+            [("재투자", [(t, conv(d)) for t, _, d, _ in a1], "#4E79A7"),
+             ("재투자 안 함", [(t, conv(d)) for t, _, d, _ in a0], "#BAB0AC")]))
+
+    # ===================== 파일: 내보내기 · 백업 · 복원 =====================
+    def export_csv(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "보유 목록 내보내기", f"portfolio_{date.today():%Y%m%d}.csv", "CSV 파일 (*.csv)")
+        if not path:
+            return
+        rows = self.db.q("SELECT * FROM holdings ORDER BY portfolio_id, sort, id")
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:  # 엑셀에서 한글이 안 깨지게
+                w = csv.writer(f)
+                w.writerow(["포트폴리오", "분류", "시장", "이름", "티커", "통화", "수량", "평균단가",
+                            "수동현재가", "목표가", "손절가", "메모"])
+                for h in rows:
+                    w.writerow([self.pf_names.get(h["portfolio_id"], ""), h["category"], h["market"],
+                                h["name"], h["ticker"] or "", h["currency"], h["qty"], h["avg"],
+                                h["manual_price"] or "", h["target"] or "", h["stop"] or "",
+                                h["note"] or ""])
+            QMessageBox.information(self, "내보내기", f"{len(rows)}개 종목을 저장했어요.\n{path}")
+        except Exception as ex:
+            QMessageBox.warning(self, "내보내기 실패", str(ex))
+
+    def backup_db(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "데이터 백업 만들기", f"portfolio_backup_{date.today():%Y%m%d}.db", "백업 파일 (*.db)")
+        if not path:
+            return
+        try:
+            dst = sqlite3.connect(path)
+            self.db.c.backup(dst)
+            dst.close()
+            QMessageBox.information(self, "백업", f"백업을 만들었어요.\n{path}")
+        except Exception as ex:
+            QMessageBox.warning(self, "백업 실패", str(ex))
+
+    def restore_db(self):
+        path, _ = QFileDialog.getOpenFileName(self, "백업에서 복원", "", "백업 파일 (*.db)")
+        if not path:
+            return
+        try:
+            chk = sqlite3.connect(path)
+            ok = chk.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='holdings'").fetchone()
+            chk.close()
+        except Exception:
+            ok = None
+        if not ok:
+            QMessageBox.warning(self, "복원", "포트폴리오 백업 파일이 아니에요.")
+            return
+        if QMessageBox.question(
+                self, "복원", "지금 데이터를 이 백업으로 바꿀까요?\n(현재 데이터는 '.before_restore' 파일로 남겨 둬요.)"
+        ) != QMessageBox.Yes:
+            return
+        try:
+            self.timer.stop()
+            self.market_timer.stop()
+            self.save_cols()
+            self.db.c.close()
+            shutil.copy(DB_PATH, DB_PATH + ".before_restore")
+            shutil.copy(path, DB_PATH)
+        except Exception as ex:
+            QMessageBox.warning(self, "복원 실패", str(ex))
+            return
+        QMessageBox.information(self, "복원 완료", "복원했어요. 프로그램을 다시 켜 주세요.")
+        QApplication.quit()
+
     # ----- 그래프 창 숨기기 / 보이기 -----
+    def current_leaf(self):
+        """지금 보고 있는 가장 안쪽 탭의 화면 (큰 탭 안에 작은 탭이 있어도 찾아요)."""
+        w = self.tabs.currentWidget()
+        while isinstance(w, QTabWidget):
+            w = w.currentWidget()
+        return w
+
     def update_panel_btn(self):
-        info = self.side_panels.get(self.tabs.currentWidget())
+        info = self.side_panels.get(self.current_leaf())
         if not info:
             self.panel_btn.setEnabled(False)
             self.panel_btn.setText("그래프 창")
@@ -1485,7 +2496,7 @@ class MainWindow(QMainWindow):
         self.panel_btn.setToolTip("이 탭의 오른쪽 그래프 창을 숨기거나 다시 보여요 (탭마다 따로 기억해요)")
 
     def toggle_panel(self):
-        info = self.side_panels.get(self.tabs.currentWidget())
+        info = self.side_panels.get(self.current_leaf())
         if not info:
             return
         key, p = info
@@ -1632,7 +2643,8 @@ class MainWindow(QMainWindow):
             by_mkt[h["market"]] = by_mkt.get(h["market"], 0) + value
             by_cur[h["currency"]] = by_cur.get(h["currency"], 0) + value
             rows_calc.append(dict(name=h["name"], ticker=h["ticker"] or "", price=price,
-                                  value=value, cost=cost, pl=pl))
+                                  value=value, cost=cost, pl=pl, market=h["market"],
+                                  currency=h["currency"], category=h["category"], qty=h["qty"]))
             values_list.append(value)
             fd = (self.fund.get(h["ticker"]) or {}) if h["ticker"] else {}
             ds = self.divs.get(h["ticker"]) if h["ticker"] else None
@@ -1651,7 +2663,17 @@ class MainWindow(QMainWindow):
                 cell(h["currency"], False), cell("-"),  # 비중은 합계를 알고 난 뒤 채움
                 cell(f"{ylds:.2f}" if ylds is not None else "-"),
                 cell(f1(fd.get("per"))), cell(f1(fd.get("pbr"))), cell(f1(fd.get("roe"))),
+                cell(price_text(h["target"], h["currency"]) if h["target"] else "-"),
+                cell(f"{(h['target'] / price - 1) * 100:+.1f}" if h["target"] and price else "-"),
+                cell(price_text(h["stop"], h["currency"]) if h["stop"] else "-"),
+                cell(h["note"] or "", False),
             ]
+            if price and h["target"] and price >= h["target"] * 0.98:  # 목표가 도달·근접
+                vals[3].setBackground(QColor("#e8f5e9"))
+                vals[3].setToolTip("목표가에 도달했거나 거의 다 왔어요")
+            elif price and h["stop"] and price <= h["stop"] * 1.02:  # 손절가 도달·근접
+                vals[3].setBackground(QColor("#ffebee"))
+                vals[3].setToolTip("손절가에 도달했거나 거의 다 왔어요")
             for j, it in enumerate(vals):
                 self.table.setItem(i, j, it)
 
@@ -1686,6 +2708,13 @@ class MainWindow(QMainWindow):
             self.render_analysis(rows_calc, by_cat, by_mkt, by_cur, by_name, tv, tc, fx)
         except Exception as ex:
             self.an_status.setText(f"분석 표시 오류: {ex}")
+        self.last_rows, self.last_fx, self.last_tv, self.last_tc = rows_calc, fx, tv, tc
+        for fn in (self.render_trend, self.render_risk, self.render_bench, self.render_rebalance,
+                   self.render_scenario, self.render_goal):
+            try:  # 한 탭에 문제가 생겨도 나머지는 계속 동작하게
+                fn()
+            except Exception as ex:
+                self.an_status.setText(f"{fn.__name__} 오류: {ex}")
 
     def make_pie(self, data, title):
         items = [(k, v) for k, v in sorted(data.items(), key=lambda kv: -kv[1]) if v > 0]
@@ -1860,7 +2889,8 @@ class MainWindow(QMainWindow):
         series.append(se)
         chart = QChart()
         chart.addSeries(series)
-        chart.setTitle(f"월별 배당금 ({unit}, 앞으로 12개월 · 세전)")
+        tag = "세후" if self.tax_chk.isChecked() else "세전"
+        chart.setTitle(f"월별 배당금 ({unit}, 앞으로 12개월 · {tag})")
         cats = []
         for m in range(1, 13):
             tot = conf12[m - 1] + est12[m - 1]
@@ -1931,6 +2961,14 @@ class MainWindow(QMainWindow):
                 items.append(dict(d=nxt, h=h, amt=amt, krw=amt * h["qty"] * rate,
                                   status="예상", note=f"작년 {d0:%Y-%m-%d}"))
         items.sort(key=lambda x: x["d"])
+        taxed = self.tax_chk.isChecked()
+        for it in items:  # 세후 추정: 미국 15%, 한국 15.4% 원천징수를 가정
+            it["pre"] = it["krw"]
+            it["post"] = it["krw"] * (0.85 if it["h"]["currency"] == "USD" else 0.846)
+            if taxed:
+                it["krw"] = it["post"]
+        self.div_pre_total = sum(it["pre"] for it in items)
+        self.div_post_total = sum(it["post"] for it in items)
 
         agg = {k: [0.0, {}] for k in months}
         conf12, est12 = [0.0] * 12, [0.0] * 12
@@ -1987,7 +3025,7 @@ class MainWindow(QMainWindow):
             self.div_total.setText("향후 12개월 배당이 없어요 (무배당 종목이거나 데이터가 없어요).")
         else:
             self.div_total.setText(
-                f"향후 12개월 배당금(세전): {self.money(year_total, fx)}"
+                f"향후 12개월 배당금({'세후' if taxed else '세전'}): {self.money(year_total, fx)}"
                 f" · 월 평균 {self.money(year_total / 12, fx)}"
                 f" · 확정 {self.money(conf_sum, fx)} / 예상 {self.money(est_sum, fx)}")
 
@@ -2101,16 +3139,19 @@ class MainWindow(QMainWindow):
             h = found[0]
             q0, a0 = h["qty"], h["avg"]
             new_avg = (q0 * a0 + v["qty"] * v["price"]) / (q0 + v["qty"])
-            self.db.x("UPDATE holdings SET qty=?, avg=?, manual_price=COALESCE(?, manual_price)"
+            self.db.x("UPDATE holdings SET qty=?, avg=?, manual_price=COALESCE(?, manual_price),"
+                      " target=COALESCE(?, target), stop=COALESCE(?, stop), note=COALESCE(?, note)"
                       " WHERE id=?",
-                      (q0 + v["qty"], new_avg, v["manual"] or None, h["id"]))
+                      (q0 + v["qty"], new_avg, v["manual"] or None, v["target"] or None,
+                       v["stop"] or None, v["note"] or None, h["id"]))
         else:
             self.db.x(
                 "INSERT INTO holdings(category,market,name,ticker,currency,qty,avg,"
-                "manual_price,portfolio_id,sort) VALUES(?,?,?,?,?,?,?,?,?,"
+                "manual_price,portfolio_id,note,target,stop,sort) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,"
                 "(SELECT COALESCE(MAX(sort),0)+1 FROM holdings))",
                 (v["cat"], v["market"], name, ticker, cur, v["qty"], v["price"],
-                 v["manual"] or None, v["pf"]),
+                 v["manual"] or None, v["pf"], v["note"] or None, v["target"] or None,
+                 v["stop"] or None),
             )
         self.render()
         self.refresh()
@@ -2153,9 +3194,10 @@ class MainWindow(QMainWindow):
         cur = {"한국": "KRW", "미국": "USD"}.get(v["market"], v["cur"])
         self.db.x(
             "UPDATE holdings SET portfolio_id=?, category=?, market=?, name=?, ticker=?,"
-            " currency=?, qty=?, avg=?, manual_price=? WHERE id=?",
+            " currency=?, qty=?, avg=?, manual_price=?, note=?, target=?, stop=? WHERE id=?",
             (v["pf"], v["cat"], v["market"], name, ticker, cur, v["qty"], v["price"],
-             v["manual"] or None, h["id"]),
+             v["manual"] or None, v["note"] or None, v["target"] or None, v["stop"] or None,
+             h["id"]),
         )
         self.render()
         self.refresh()
