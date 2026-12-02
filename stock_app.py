@@ -378,6 +378,7 @@ def normalize(market, q):
 
 
 _UPCOMING_CACHE = {}  # {티커: (조회 시각, [(배당락일, 주당 금액 또는 None, 지급일 또는 None)])}
+_PAY_LAG = {}  # {티커: 과거 '배당락일 → 지급일' 간격(일)의 중앙값}
 NASDAQ_HDR = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
@@ -395,7 +396,8 @@ def _mdy(text):
 
 
 def nasdaq_upcoming(symbol):
-    """미국 종목의 이미 발표된 배당 일정(오늘 이후). 반환: [(배당락일, 주당 금액, 지급일), ...]"""
+    """미국 종목의 이미 발표된 배당 일정(오늘 이후)과, 과거 기록으로 구한 지급 간격.
+    반환: ([(배당락일, 주당 금액, 지급일), ...], 지급 간격(일) 또는 None)"""
     rows = []
     for cls in ("stocks", "etf"):
         try:
@@ -409,17 +411,20 @@ def nasdaq_upcoming(symbol):
             rows = []
         if rows:
             break
-    out = []
+    out, lags = [], []
     for r in rows:
-        ex = _mdy(r.get("exOrEffDate"))
+        ex, pay = _mdy(r.get("exOrEffDate")), _mdy(r.get("paymentDate"))
+        if ex and pay and 0 <= (pay - ex).days <= 120:
+            lags.append((ex, (pay - ex).days))
         try:
             amt = float(str(r.get("amount") or "").replace("$", "").replace(",", ""))
         except ValueError:
             continue
         if ex and ex >= date.today():
-            pay = _mdy(r.get("paymentDate"))
             out.append((ex.isoformat(), amt, pay.isoformat() if pay else None))
-    return out
+    lags.sort(key=lambda t: t[0], reverse=True)
+    vals = sorted(v for _, v in lags[:8])  # 최근 8건의 중앙값
+    return out, (vals[len(vals) // 2] if vals else None)
 
 
 def yahoo_calendar(ys, ticker):
@@ -451,9 +456,16 @@ def get_upcoming(ticker, ys):
     hit = _UPCOMING_CACHE.get(ticker)
     if hit and time.time() - hit[0] < 6 * 3600:
         return hit[1]
-    rows = [] if ticker.endswith((".KS", ".KQ")) else nasdaq_upcoming(ticker)
+    rows, lag = ([], None) if ticker.endswith((".KS", ".KQ")) else nasdaq_upcoming(ticker)
     if not rows:
         rows = yahoo_calendar(ys, ticker)
+    if lag is None and rows and rows[0][2]:  # 야후가 알려 준 한 건으로라도 간격을 구함
+        try:
+            lag = (date.fromisoformat(rows[0][2]) - date.fromisoformat(rows[0][0])).days
+        except ValueError:
+            lag = None
+    if lag is not None:
+        _PAY_LAG[ticker] = lag
     _UPCOMING_CACHE[ticker] = (time.time(), rows)
     return rows
 
@@ -477,6 +489,8 @@ class PriceWorker(QThread):
             series[t] = ser
             if t != "KRW=X":
                 upcoming[t] = get_upcoming(t, ys)
+                if t in _PAY_LAG:
+                    stats[t]["pay_lag"] = _PAY_LAG[t]  # 지급일 추정에 쓰임
         for b in ("^GSPC", "^KS11"):  # 벤치마크: S&P500, 코스피
             series[b] = yahoo_quote(b)[3]
         self.done.emit(prices, divs, upcoming, stats, series)
@@ -1128,7 +1142,7 @@ class MainWindow(QMainWindow):
                 "52주 고점 대비(%)", "52주 범위 위치(%)", "1개월(%)", "6개월(%)", "1년(%)",
                 "목표주가 여력(%)", "손익(원)", "손익 기여(%p)"]
     MON_HEAD = ["월 (배당락일 기준)", "배당금(원)", "배당 주는 종목 (✔ = 확정)"]
-    DIV_HEAD = ["배당락일", "구분", "종목", "주당 배당금", "수량", "수령액(원)", "지급일 / 근거"]
+    DIV_HEAD = ["배당락일", "구분", "종목", "주당 배당금", "수량", "수령액(원)", "지급일", "근거"]
     HOL_HEAD = ["날짜", "요일", "시장", "구분", "사유", "남은 날"]
     NAME_COL = 3  # 이름 열은 숨길 수 없게 고정
     COL_DEFAULT_HIDDEN = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
@@ -1152,16 +1166,23 @@ class MainWindow(QMainWindow):
 
         root = QWidget()
         lay = QVBoxLayout(root)
+        lay.setSpacing(8)
         pbar = QHBoxLayout()
-        pbar.addWidget(QLabel("포트폴리오"))
+        pbar.setSpacing(8)
+        pf_title = QLabel("포트폴리오")
+        pf_title.setStyleSheet("font-weight:600;")
+        pbar.addWidget(pf_title)
         self.pf = QComboBox()
-        self.pf.setMinimumWidth(200)
+        self.pf.setMinimumWidth(220)
         pbar.addWidget(self.pf)
-        for text, fn in [("새 포트폴리오", self.on_pf_new), ("이름 변경", self.on_pf_rename),
-                         ("포트폴리오 삭제", self.on_pf_delete)]:
-            b = QPushButton(text)
-            b.clicked.connect(fn)
-            pbar.addWidget(b)
+        mbtn = QPushButton("포트폴리오 관리 ▾")  # 새로 만들기 · 이름 변경 · 삭제를 한 곳에 모음
+        pm = QMenu(self)
+        pm.addAction("새 포트폴리오…", self.on_pf_new)
+        pm.addAction("이름 변경…", self.on_pf_rename)
+        pm.addSeparator()
+        pm.addAction("삭제…", self.on_pf_delete)
+        mbtn.setMenu(pm)
+        pbar.addWidget(mbtn)
         saved = self.db.get_setting("pf_id", "")
         first_id = self.db.q("SELECT id FROM portfolios ORDER BY id LIMIT 1")[0]["id"]
         try:
@@ -1174,7 +1195,8 @@ class MainWindow(QMainWindow):
         bar = pbar  # 포트폴리오 선택 줄 오른쪽에 표시 통화 · 시트 · 새로고침을 이어 붙임
         bar.addStretch()
         self.fx_label = QLabel("USD/KRW -")
-        self.fx_label.setStyleSheet("font-weight:600; color:#1565c0; padding-right:12px;")
+        self.fx_label.setStyleSheet(
+            "font-weight:600; color:#1565c0; background:#e3f2fd; border-radius:10px; padding:3px 10px;")
         self.fx_label.setToolTip("달러/원 환율 (새로고침할 때 갱신되는 지연 시세)")
         bar.addWidget(self.fx_label)
         bar.addWidget(QLabel("표시 통화"))
@@ -1183,12 +1205,9 @@ class MainWindow(QMainWindow):
         self.cur_mode.setCurrentIndex(1 if self.db.get_setting("disp_cur") == "USD" else 0)
         self.cur_mode.currentIndexChanged.connect(self.on_cur_mode)
         bar.addWidget(self.cur_mode)
-        bar.addWidget(QLabel("구글 시트 CSV"))
+        # 구글 시트 시세 주소는 자주 안 바꾸니 화면에서는 빼고 '설정' 메뉴에서 바꿔요
         self.sheet = QLineEdit(self.db.get_setting("sheet_url"))
-        self.sheet.setPlaceholderText("선택: 게시된 CSV 주소")
-        self.sheet.setMinimumWidth(200)
-        self.sheet.editingFinished.connect(self.on_sheet)
-        bar.addWidget(self.sheet)
+        self.sheet.hide()
         rb = QPushButton("⟳ 새로고침")
         rb.clicked.connect(self.refresh)
         bar.addWidget(rb)
@@ -1196,10 +1215,13 @@ class MainWindow(QMainWindow):
 
         srow = QHBoxLayout()
         self.sums = {}
+        srow.setSpacing(10)
         for key in ["총 평가금액", "총 투자금", "평가 손익"]:
             lb = QLabel()
-            lb.setStyleSheet("font-size:16px; padding:6px;")
-            srow.addWidget(lb)
+            lb.setTextFormat(Qt.RichText)
+            lb.setStyleSheet(
+                "background:#f6f8fa; border:1px solid #d0d7de; border-radius:10px; padding:8px 14px;")
+            srow.addWidget(lb, 1)
             self.sums[key] = lb
         lay.addLayout(srow)
 
@@ -1263,8 +1285,9 @@ class MainWindow(QMainWindow):
         divw = QWidget()
         dl = QVBoxLayout(divw)
         self.div_note = QLabel(
-            "✔는 이미 발표된 '확정' 배당 일정이고, 아직 발표되지 않은 달은 과거 12개월 기록을 "
-            "1년 뒤로 옮긴 '예상치'예요. 금액은 세전이고, 지급일은 배당락일보다 보통 수 주~수 개월 뒤예요.")
+            "✔는 이미 발표된 '확정' 일정이에요(지급일도 발표된 날짜). 아직 발표되지 않은 달은 과거 기록을 "
+            "1년 뒤로 옮긴 '예상치'이고, 지급일은 그 종목의 과거 '배당락일→지급일' 간격으로 추정해요. "
+            "한국 종목은 지급일 자료를 구할 수 없어 '발표 후 확인'으로 표시돼요. 금액은 기본 세전이에요.")
         self.div_note.setWordWrap(True)
         self.div_note.setStyleSheet("color:#666; padding:4px;")
         self.div_total = QLabel("배당 정보를 불러오는 중…")
@@ -1300,6 +1323,12 @@ class MainWindow(QMainWindow):
         self.tax_chk.setChecked(self.db.get_setting("div_aftertax", "0") == "1")
         self.tax_chk.stateChanged.connect(self.on_tax_changed)
         dbar.addWidget(self.tax_chk)
+        self.pay_chk = QCheckBox("지급 예상월 기준으로 보기")
+        self.pay_chk.setChecked(self.db.get_setting("div_paybasis", "0") == "1")
+        self.pay_chk.setToolTip("돈이 실제로 들어오는 달 기준으로 월별 표와 막대 그래프를 보여요 "
+                                "(지급일을 알 수 없는 종목은 배당락일 달로 표시)")
+        self.pay_chk.stateChanged.connect(self.on_pay_basis_changed)
+        dbar.addWidget(self.pay_chk)
         dbar.addStretch()
         for text, cfg in (("월별 표 열 설정", self.mon_cols), ("상세 표 열 설정", self.det_cols)):
             b = QPushButton(text)
@@ -1454,6 +1483,8 @@ class MainWindow(QMainWindow):
         menu.addAction("백업에서 복원…", self.restore_db)
         menu.addSeparator()
         menu.addAction("종료", self.close)
+        smenu = self.menuBar().addMenu("설정")
+        smenu.addAction("구글 시트 시세 주소…", self.on_sheet_dialog)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -1618,6 +1649,10 @@ class MainWindow(QMainWindow):
         if not (0 <= new < len(self.row_ids)):
             return
         self.reorder(r, new + 1 if delta > 0 else new)
+
+    def on_pay_basis_changed(self, *_):
+        self.db.set_setting("div_paybasis", "1" if self.pay_chk.isChecked() else "0")
+        self.render()
 
     def on_tax_changed(self, *_):
         self.db.set_setting("div_aftertax", "1" if self.tax_chk.isChecked() else "0")
@@ -2603,6 +2638,14 @@ class MainWindow(QMainWindow):
         self.db.set_setting("disp_cur", "USD" if self.usd() else "KRW")
         self.render()
 
+    def on_sheet_dialog(self):
+        url, ok = QInputDialog.getText(
+            self, "구글 시트 시세 주소", "게시된 CSV 주소 (비워 두면 야후 시세만 써요):",
+            QLineEdit.Normal, self.sheet.text())
+        if ok:
+            self.sheet.setText(url.strip())
+            self.on_sheet()
+
     def on_sheet(self):
         self.db.set_setting("sheet_url", self.sheet.text().strip())
         self.refresh()
@@ -2683,24 +2726,15 @@ class MainWindow(QMainWindow):
         pl_total = tv - tc
         pct = pl_total / tc * 100 if tc else 0.0
         
-        self.sums["총 평가금액"].setText(f"총 평가금액\n{self.money(tv, fx)}")
-        self.sums["총 투자금"].setText(f"총 투자금\n{self.money(tc, fx)}")
+        small = "<span style='color:#666; font-size:12px'>{}</span><br>"
+        big = "<span style='font-size:22px; font-weight:600; color:{}'>{}</span>"
+        self.sums["총 평가금액"].setText(small.format("총 평가금액") + big.format("#000", self.money(tv, fx)))
+        self.sums["총 투자금"].setText(small.format("총 투자금") + big.format("#000", self.money(tc, fx)))
+        col = "#d32f2f" if pl_total > 0 else "#1976d2" if pl_total < 0 else "#000"  # 상승 빨강 / 하락 파랑
+        self.sums["평가 손익"].setText(
+            small.format("평가 손익") + big.format(col, self.money(pl_total, fx))
+            + f" <span style='font-size:15px; color:{col}'>({pct:+.2f}%)</span>")
 
-        # [핵심 1] QLabel이 HTML(Rich Text) 태그를 인식하도록 설정
-        self.sums["평가 손익"].setTextFormat(Qt.RichText)
-
-        # [핵심 2] 부호에 따라 적용할 색상 지정
-        if pl_total > 0:
-            color_style = "color: red;"
-        elif pl_total < 0:
-            color_style = "color: blue;"
-        else:
-            color_style = "color: black;"
-
-        # [핵심 3] 제목은 검은색, 숫자 및 퍼센트만 <span> 태그로 색상 적용
-        value_text = f"{self.money(pl_total, fx)} ({pct:+.2f}%)"
-        self.sums["평가 손익"].setText(f"평가 손익<br><span style='{color_style}'>{value_text}</span>")
-        
         self.chart_data = (by_cat, by_name, tv)
         self.draw_chart()
         self.render_dividends(holdings, fx)
@@ -2911,8 +2945,10 @@ class MainWindow(QMainWindow):
     def render_dividends(self, holdings, fx):
         today = date.today()
         unit = "USD" if self.usd() else "원"
-        self.mtable.setHorizontalHeaderLabels(
-            [t.replace("(원)", f"({unit})") for t in self.MON_HEAD])
+        by_pay = self.pay_chk.isChecked()
+        heads = [t.replace("(원)", f"({unit})") for t in self.MON_HEAD]
+        heads[0] = "월 (지급 예상일 기준)" if by_pay else "월 (배당락일 기준)"
+        self.mtable.setHorizontalHeaderLabels(heads)
         self.dtable.setHorizontalHeaderLabels(
             [t.replace("(원)", f"({unit})") for t in self.DIV_HEAD])
         months = []
@@ -2931,6 +2967,7 @@ class MainWindow(QMainWindow):
             rate = fx if h["currency"] == "USD" else 1.0
             hist = self.divs.get(h["ticker"], [])
             last_amt = hist[-1][1] if hist else None
+            lag = (self.stats.get(h["ticker"]) or {}).get("pay_lag")  # 과거 배당락일→지급일 간격(일)
             confirmed = []
             # 1) 이미 발표된(확정) 일정
             for exs, amt, pay in (self.upcoming.get(h["ticker"]) or []):
@@ -2942,11 +2979,17 @@ class MainWindow(QMainWindow):
                 if a is None or exd < today or (exd.year, exd.month) not in mset:
                     continue
                 confirmed.append(exd)
-                note = f"지급일 {pay}" if pay else "발표됨"
-                if not amt:
-                    note += " (금액은 직전 배당 기준)"
+                pay_d, pay_est = None, False
+                if pay:
+                    try:
+                        pay_d = date.fromisoformat(pay)
+                    except ValueError:
+                        pay_d = None
+                if pay_d is None and lag is not None:
+                    pay_d, pay_est = exd + timedelta(days=lag), True
+                note = "발표됨" + ("" if amt else " (금액은 직전 배당 기준)")
                 items.append(dict(d=exd, h=h, amt=a, krw=a * h["qty"] * rate,
-                                  status="확정", note=note))
+                                  status="확정", note=note, pay=pay_d, pay_est=pay_est))
             # 2) 아직 발표되지 않은 달은 작년 기록으로 예상
             for ds, amt in hist:
                 d0 = date.fromisoformat(ds)
@@ -2959,7 +3002,9 @@ class MainWindow(QMainWindow):
                 if any(abs((nxt - c).days) <= 45 for c in confirmed):
                     continue  # 같은 배당이 확정 일정으로 이미 잡혀 있음
                 items.append(dict(d=nxt, h=h, amt=amt, krw=amt * h["qty"] * rate,
-                                  status="예상", note=f"작년 {d0:%Y-%m-%d}"))
+                                  status="예상", note=f"작년 {d0:%Y-%m-%d}",
+                                  pay=(nxt + timedelta(days=lag)) if lag is not None else None,
+                                  pay_est=True))
         items.sort(key=lambda x: x["d"])
         taxed = self.tax_chk.isChecked()
         for it in items:  # 세후 추정: 미국 15%, 한국 15.4% 원천징수를 가정
@@ -2975,18 +3020,23 @@ class MainWindow(QMainWindow):
         conf_sum = est_sum = 0.0
         by_div = {}
         for it in items:
-            k = (it["d"].year, it["d"].month)
-            agg[k][0] += it["krw"]
-            names = agg[k][1]
-            names[it["h"]["name"]] = names.get(it["h"]["name"], False) or it["status"] == "확정"
+            bd = it["pay"] if (by_pay and it["pay"]) else it["d"]  # 월별로 묶는 기준 날짜
+            k = (bd.year, bd.month)
             by_div[it["h"]["name"]] = by_div.get(it["h"]["name"], 0) + it["krw"]
             val = it["krw"] / fx if self.usd() else it["krw"]
             if it["status"] == "확정":
-                conf12[it["d"].month - 1] += val
                 conf_sum += it["krw"]
             else:
-                est12[it["d"].month - 1] += val
                 est_sum += it["krw"]
+            if k not in agg:  # 지급월 기준에서 12개월 밖으로 넘어가는 건은 월별 표에서만 제외
+                continue
+            agg[k][0] += it["krw"]
+            names = agg[k][1]
+            names[it["h"]["name"]] = names.get(it["h"]["name"], False) or it["status"] == "확정"
+            if it["status"] == "확정":
+                conf12[bd.month - 1] += val
+            else:
+                est12[bd.month - 1] += val
         self.divchart.setChart(self.make_pie(by_div, "종목별 배당 비중 (향후 12개월)"))
         self.divbar.setChart(self.make_bar(conf12, est12, unit))
 
@@ -3004,10 +3054,17 @@ class MainWindow(QMainWindow):
             h = it["h"]
             per = (f"{it['amt']:,.2f} USD" if h["currency"] == "USD"
                    else f"{it['amt']:,.0f} KRW")
+            if it["pay"] and not it["pay_est"]:
+                pay_txt, pay_color = f"{it['pay']:%Y-%m-%d} (확정)", green
+            elif it["pay"]:
+                pay_txt, pay_color = f"약 {it['pay']:%m/%d} (예상)", None
+            else:
+                pay_txt, pay_color = "발표 후 확인", None
             row = [cell(it["d"].strftime("%Y-%m-%d"), False),
                    cell(it["status"], False, green if it["status"] == "확정" else None),
                    cell(h["name"], False), cell(per), cell(f"{h['qty']:,.4g}"),
-                   cell(self.num(it["krw"], fx)), cell(it["note"], False)]
+                   cell(self.num(it["krw"], fx)), cell(pay_txt, False, pay_color),
+                   cell(it["note"], False)]
             for j, c in enumerate(row):
                 self.dtable.setItem(i, j, c)
 
@@ -3016,7 +3073,7 @@ class MainWindow(QMainWindow):
                 if cfg.need_autosize:
                     cfg.autosize()
 
-        year_total = sum(v[0] for v in agg.values())
+        year_total = sum(it["krw"] for it in items)
         if not holdings:
             self.div_total.setText("보유 종목을 추가하면 배당 일정이 나타나요.")
         elif not self.divs:
