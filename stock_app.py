@@ -1284,20 +1284,20 @@ class MainWindow(QMainWindow):
         self.divs = {}
         divw = QWidget()
         dl = QVBoxLayout(divw)
-        self.div_note = QLabel(
-            "✔는 이미 발표된 '확정' 일정이에요(지급일도 발표된 날짜). 아직 발표되지 않은 달은 과거 기록을 "
-            "1년 뒤로 옮긴 '예상치'이고, 지급일은 그 종목의 과거 '배당락일→지급일' 간격으로 추정해요. "
-            "한국 종목은 지급일 자료를 구할 수 없어 '발표 후 확인'으로 표시돼요. 금액은 기본 세전이에요.")
-        self.div_note.setWordWrap(True)
-        self.div_note.setStyleSheet("color:#666; padding:4px;")
+        # 긴 설명은 'ⓘ 보는 법' 버튼으로 빼고, 화면에는 한 줄 범례만 둬서 표가 넓게 보이게 해요
+        self.div_note = QLabel("✔ = 발표된 확정 일정 · 그 외는 과거 기록으로 추정한 예상 · 금액은 기본 세전")
+        self.div_note.setStyleSheet("color:#666; font-size:12px;")
         self.div_total = QLabel("배당 정보를 불러오는 중…")
-        self.div_total.setStyleSheet("font-size:16px; padding:4px;")
+        self.div_total.setTextFormat(Qt.RichText)
+        self.div_total.setStyleSheet(
+            "background:#f6f8fa; border:1px solid #d0d7de; border-radius:10px; padding:8px 14px;")
         self.mtable = QTableWidget(0, len(self.MON_HEAD))
         self.mtable.setHorizontalHeaderLabels(self.MON_HEAD)
         self.dtable = QTableWidget(0, len(self.DIV_HEAD))
         self.dtable.setHorizontalHeaderLabels(self.DIV_HEAD)
         for t in (self.mtable, self.dtable):
             t.setEditTriggers(QTableWidget.NoEditTriggers)
+            t.setStyleSheet("QTableWidget { font-size: 13px; }")
         # 두 표 모두 열 너비 조절 · 순서 이동 · 보이기/숨기기 (설정은 저장돼요)
         self.mon_cols = ColumnConfig(self.mtable, self.db, "mon_col_state", self.MON_HEAD, keep=(0,))
         self.det_cols = ColumnConfig(self.dtable, self.db, "det_col_state", self.DIV_HEAD, keep=(0,))
@@ -1308,18 +1308,20 @@ class MainWindow(QMainWindow):
         chart_tabs = QTabWidget()
         chart_tabs.addTab(self.divchart, "종목별 비중")
         chart_tabs.addTab(self.divbar, "월별 배당금")
-        top = QSplitter(Qt.Horizontal)
+        top = QSplitter(Qt.Horizontal)  # '월별 요약' 화면: 왼쪽 표 + 오른쪽 그래프
         top.addWidget(self.mtable)
         top.addWidget(chart_tabs)
-        top.setSizes([650, 600])
-        dsplit = QSplitter(Qt.Vertical)
-        dsplit.addWidget(top)
-        dsplit.addWidget(self.dtable)
-        dsplit.setSizes([360, 300])
-        dl.addWidget(self.div_note)
+        top.setSizes([620, 620])
+        div_inner = QTabWidget()  # 월별 요약 / 상세 일정을 따로 탭으로 나눠 각자 넓게 보여요
+        div_inner.setDocumentMode(True)
+        div_inner.addTab(top, "월별 요약")
+        div_inner.addTab(self.dtable, "상세 일정")
+        divw.inner_tabs = div_inner
+        dl.setSpacing(8)
         dl.addWidget(self.div_total)
         dbar = QHBoxLayout()
-        self.tax_chk = QCheckBox("세후로 보기 (미국 15%, 한국 15.4% 가정)")
+        self.tax_chk = QCheckBox("세후로 보기")
+        self.tax_chk.setToolTip("미국 15%, 한국 15.4% 원천징수를 가정한 추정값이에요")
         self.tax_chk.setChecked(self.db.get_setting("div_aftertax", "0") == "1")
         self.tax_chk.stateChanged.connect(self.on_tax_changed)
         dbar.addWidget(self.tax_chk)
@@ -1329,13 +1331,17 @@ class MainWindow(QMainWindow):
                                 "(지급일을 알 수 없는 종목은 배당락일 달로 표시)")
         self.pay_chk.stateChanged.connect(self.on_pay_basis_changed)
         dbar.addWidget(self.pay_chk)
+        help_btn = QPushButton("ⓘ 보는 법")
+        help_btn.clicked.connect(self.show_div_help)
+        dbar.addWidget(help_btn)
         dbar.addStretch()
         for text, cfg in (("월별 표 열 설정", self.mon_cols), ("상세 표 열 설정", self.det_cols)):
             b = QPushButton(text)
             b.setMenu(cfg.menu)
             dbar.addWidget(b)
         dl.addLayout(dbar)
-        dl.addWidget(dsplit)
+        dl.addWidget(self.div_note)
+        dl.addWidget(div_inner, 1)
 
         # ----- 분석 탭 (배분·집중도 / 밸류에이션) -----
         alloc = QWidget()
@@ -1449,7 +1455,7 @@ class MainWindow(QMainWindow):
         tool_tabs = QTabWidget()
         tool_tabs.addTab(self.build_rebalance_tab(), "리밸런싱")
         tool_tabs.addTab(self.build_scenario_tab(), "시나리오")
-        self.nested_tabs = (sub, div_tabs, tool_tabs)
+        self.nested_tabs = (sub, div_tabs, tool_tabs, div_inner)
         for nt in self.nested_tabs:
             nt.setDocumentMode(True)
 
@@ -1464,7 +1470,7 @@ class MainWindow(QMainWindow):
         # 탭 오른쪽 끝 버튼 하나로, 지금 보고 있는 탭의 오른쪽 그래프 창을 숨기거나 보여요.
         # 탭마다 상태를 따로 기억해요 (포트폴리오 탭에서 숨겨도 배당 탭은 그대로 보여요).
         self.tabs = tabs
-        self.side_panels = {split: ("pf", panel), divw: ("div", chart_tabs)}
+        self.side_panels = {split: ("pf", panel), top: ("div", chart_tabs)}
         self.panel_btn = QPushButton()
         self.panel_btn.clicked.connect(self.toggle_panel)
         tabs.setCornerWidget(self.panel_btn, Qt.TopRightCorner)
@@ -1649,6 +1655,16 @@ class MainWindow(QMainWindow):
         if not (0 <= new < len(self.row_ids)):
             return
         self.reorder(r, new + 1 if delta > 0 else new)
+
+    def show_div_help(self):
+        QMessageBox.information(
+            self, "배당 화면 보는 법",
+            "✔ 표시는 회사가 이미 발표한 '확정' 배당 일정이에요 (지급일도 발표된 날짜).\n\n"
+            "아직 발표되지 않은 달은 과거 12개월 기록을 1년 뒤로 옮긴 '예상치'이고, 지급일은 그 종목의 "
+            "과거 '배당락일→지급일' 간격으로 추정해요.\n\n"
+            "한국 종목은 지급일 자료를 구할 수 없어 '발표 후 확인'으로 표시돼요.\n\n"
+            "금액은 기본 세전이에요. '세후로 보기'를 켜면 미국 15%, 한국 15.4%를 뺀 추정값을 보여 줘요.\n\n"
+            "'지급 예상월 기준으로 보기'를 켜면 월별 표와 막대 그래프가 돈이 들어오는 달 기준으로 바뀌어요.")
 
     def on_pay_basis_changed(self, *_):
         self.db.set_setting("div_paybasis", "1" if self.pay_chk.isChecked() else "0")
@@ -2514,8 +2530,13 @@ class MainWindow(QMainWindow):
     def current_leaf(self):
         """지금 보고 있는 가장 안쪽 탭의 화면 (큰 탭 안에 작은 탭이 있어도 찾아요)."""
         w = self.tabs.currentWidget()
-        while isinstance(w, QTabWidget):
-            w = w.currentWidget()
+        while True:
+            if isinstance(w, QTabWidget):
+                w = w.currentWidget()
+            elif getattr(w, "inner_tabs", None) is not None:  # 배당 일정 화면 안쪽 탭
+                w = w.inner_tabs.currentWidget()
+            else:
+                break
         return w
 
     def update_panel_btn(self):
@@ -3081,10 +3102,15 @@ class MainWindow(QMainWindow):
         elif not items:
             self.div_total.setText("향후 12개월 배당이 없어요 (무배당 종목이거나 데이터가 없어요).")
         else:
+            tag = "세후" if taxed else "세전"
+            small = "<span style='color:#666; font-size:12px'>{}</span><br>"
+            big = "<span style='font-size:20px; font-weight:600'>{}</span>"
+            t1 = small.format(f"향후 12개월 배당금 ({tag})") + big.format(self.money(year_total, fx))
+            t2 = small.format("월 평균") + big.format(self.money(year_total / 12, fx))
+            t3 = small.format("확정 / 예상") + big.format(
+                f"{self.money(conf_sum, fx)} / {self.money(est_sum, fx)}")
             self.div_total.setText(
-                f"향후 12개월 배당금({'세후' if taxed else '세전'}): {self.money(year_total, fx)}"
-                f" · 월 평균 {self.money(year_total / 12, fx)}"
-                f" · 확정 {self.money(conf_sum, fx)} / 예상 {self.money(est_sum, fx)}")
+                f"<table width='100%'><tr><td>{t1}</td><td>{t2}</td><td>{t3}</td></tr></table>")
 
     # ----- 포트폴리오 -----
     def pid(self):
